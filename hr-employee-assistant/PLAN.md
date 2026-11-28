@@ -1,35 +1,70 @@
 # hr-employee-assistant: analysis and development plan
 
-Status: planned, no code yet. Open decisions are listed at the end.
+Status: planned, no code yet. Key decisions recorded on 2026-11-28; remaining
+open decisions are listed at the end.
 
 ## Vision
 
 A mobile app (chat and voice) for employees, backed by the same company RAG
 built for the onboarding agent, so they can ask what is going on in the
-company: events (a cricket match), newly introduced policies, anything on the
-internal portal. Later it also connects to the HR application (API or MCP) for
-actions such as applying for leave or a Provident Fund loan.
+company: events (a cricket match), newly introduced policies, and so on. Later
+phases add the internal portal as an automatic source and connect the HR system
+for actions such as applying for leave or a Provident Fund loan.
 
-Knowledge reaches the RAG from two sources: a scheduled crawler of the internal
-portal, and HR uploads.
+## Decisions made
+
+| Topic | Decision |
+|---|---|
+| Knowledge for phase 1 | The portal information already provided for the onboarding agent, plus HR uploads |
+| Portal integration (crawler) | Later phase |
+| HR system integration | Later phase, once the HR system provides an API |
+| Mobile | React Native, Android first |
+| Production LLM | Claude |
+| Hosting | On-premises |
 
 ## What this really is
 
-One app, but five parts, and the app is the smallest:
-
-1. **Ingestion**: portal crawler plus HR uploads, both writing into one knowledge base.
-2. **Knowledge service**: the RAG, upgraded to handle changing content.
-3. **Assistant API**: the brain: chat, voice, tools, auth.
-4. **HR-system integration**: leave, PF loan and similar actions.
-5. **Mobile app**: chat, voice and a feed.
+1. **Knowledge service**: the RAG, upgraded to handle changing content, with HR uploads feeding it.
+2. **Assistant API**: the brain: chat, voice, tools, auth.
+3. **Mobile app**: chat, voice and a feed.
+4. **Later: ingestion from the portal** (crawler).
+5. **Later: HR-system integration** (leave, PF loan and similar).
 
 ```
-Portal ──crawler──┐
-                  ├─► knowledge-service ─► Qdrant ◄── assistant-api ◄── mobile app
-HR admin UI ──────┘   (ingest + search)               │  │              (chat, voice, feed)
-                                                      │  └─ LiveKit + voice glue
-                                                      └─ HrSystemClient ─► HR app (API/MCP)
+                         ┌────────────────── on-premises ──────────────────┐
+HR admin UI ───────────► knowledge-service ─► Qdrant ◄── assistant-api ◄───┼── Android app
+Portal (later) ─crawl──►  (ingest + search)   Ollama       │        │      │   (chat, voice, feed)
+HR system (later) ◄────── HrSystemClient ──────────────────┘        │      │
+                         └──────────────────────────────────────────┼──────┘
+                                                                    ▼
+                                                    Claude (cloud API, outbound HTTPS)
 ```
+
+## On-premises with Claude
+
+- **Claude does not run on our servers.** The documented routes (Claude API,
+  Claude Platform on AWS, Amazon Bedrock, Google Vertex AI, Microsoft Foundry)
+  are all cloud services. Documents, vector store, embeddings, logs and the app
+  backend stay on-prem; each question, plus the passages retrieved for it,
+  leaves the network. This needs company sign-off and outbound HTTPS.
+- **Data residency.** On the Claude API the inference geography setting offers
+  only `us` or `global`. If data must stay in a particular region, check the
+  cloud providers' regional offerings before choosing a route.
+- **Embeddings stay local** (Ollama `nomic-embed-text`, as today).
+- **Provider swap.** Keep the model behind configuration. Evaluate LangChain4j's
+  Anthropic integration against the official Anthropic Java SDK in a short spike:
+  some current Claude models reject forced tool choice and sampling parameters,
+  so verify streaming, tool use and structured output before committing.
+- **Model choice (open).** Prices per million tokens, input / output, as of
+  2026-11: Opus 5.5 `claude-opus-5-5` $4 / $20; Sonnet 5.5 `claude-sonnet-5-5`
+  $2 / $10; Haiku 5.5 `claude-haiku-5-5` $0.10 / $0.50 (prompts up to 100K
+  tokens). Start evaluation on Opus 5.5 and compare the others on the same eval
+  set. Use prompt caching for the stable system prompt and tool definitions.
+- **Voice is the conflict.** LiveKit Cloud and Deepgram / Cartesia /
+  Speechmatics, as used today, are cloud services. Either accept that audio
+  leaves the network, or evaluate self-hosted LiveKit plus self-hosted speech
+  models. Decide before the voice milestone.
+- **Phones must reach the backend**, through a VPN or a published HTTPS endpoint.
 
 ## What the existing code tells us
 
@@ -45,11 +80,11 @@ HR admin UI ──────┘   (ingest + search)               │  │    
   Chunks are 500 characters with no heading context. A bigger KB makes this
   worse unless we add hybrid search (vector plus keyword), heading-aware chunks
   and possibly reranking.
-- **Groq's 8000 TPM cap broke us at one user.** Production needs a paid tier or
-  another provider.
-- **`TurnLog` writes raw input, output and tool results to the log.** Fine for
-  onboarding; not once leave and loan data flows through. It needs redaction
-  and a retention policy.
+- **The development LLM (Groq free tier) cannot carry production load**; its
+  8000 tokens-per-minute cap broke at one user. Check the rate limits of the
+  Claude account before the pilot.
+- **`TurnLog` writes raw input, output and tool results to the log.** It needs
+  redaction and a retention policy before real employees use it.
 
 ## Design decisions
 
@@ -60,78 +95,73 @@ HR admin UI ──────┘   (ingest + search)               │  │    
    `getLatestAnnouncements`) alongside `searchKnowledge`. Expired events drop
    out automatically, and answers cite their source.
 2. **Not everything goes through the LLM.** The app has a Feed screen
-   (announcements and events straight from the API) and plain forms for leave
-   and loan. Chat and voice are the convenient layer over the same endpoints:
-   more reliable and cheaper.
-3. **The model never executes writes.** For leave and PF loan:
-   - The model proposes, and the backend returns a confirmation card with a
-     short-lived signed token.
-   - The employee taps Confirm in the app, and only then does the backend call
-     the HR system.
-   - This is also the structural defence against prompt injection from crawled
-     pages.
-   - Voice can propose but cannot confirm. Loans also need biometric re-auth.
-   - Eligibility and approval stay in the HR system. We add idempotency keys
-     and an audit log.
-4. **Identity comes from the token, never the model.** The employee ID passed
-   to tools is taken from the validated SSO token (OIDC), never from a
+   (announcements and events straight from the API). Chat and voice are the
+   convenient layer over the same endpoints: more reliable and cheaper.
+3. **Identity comes from the token, never the model.** The employee identity
+   passed to tools is taken from the validated sign-in token, never from a
    model-supplied argument. Restricted content is filtered by `audience` at
-   retrieval. Personal data (leave balances) is fetched live through tools and
-   never embedded in the vector store.
-5. **Crawled and uploaded text is untrusted input.** It goes into the prompt as
-   delimited data, and decision 3 means a poisoned page cannot trigger an
-   action.
-6. **`HrSystemClient` is an interface**, like `EmailSender`: `MockHrSystemClient`
-   first, then a REST or MCP implementation once the real system is known. Build
-   our own MCP server only if several agents need the same actions.
-7. **Crawler details.** Prefer an API, RSS or sitemap over HTML scraping. Use
-   content hashes for change detection. Parse PDF and DOCX attachments (Tika).
-   Remove nav and boilerplate. Tombstone pages that disappear. Keep a per-source
-   schedule and run history. HR-uploaded content outranks crawled content when
-   they conflict.
-8. **Mobile voice reuses what we have.** Text chat streams over HTTPS from the
-   same OpenAI-compatible endpoint (no LiveKit needed). Voice reuses the Python
-   glue with a different persona; the Deepgram / Speechmatics / Cartesia switch
-   already exists.
+   retrieval.
+4. **Uploaded (and later crawled) text is untrusted input.** It goes into the
+   prompt as delimited data.
+5. **Mobile voice reuses what we have.** Text chat streams over HTTPS from the
+   assistant API (no LiveKit needed). Voice reuses the Python glue with a
+   different persona, subject to the on-premises decision above.
+
+### Held for later phases
+
+- **The model never executes writes.** For leave and PF loan the model proposes,
+  the backend returns a confirmation card with a short-lived signed token, and
+  only the employee's tap calls the HR system. Voice can propose but cannot
+  confirm. Loans also need biometric re-auth. Eligibility and approval stay in
+  the HR system, with idempotency keys and an audit log. Personal data such as
+  leave balances is fetched live and never embedded in the vector store.
+- **`HrSystemClient` is an interface**, like `EmailSender`: a mock first, then a
+  REST or MCP implementation matching the API the HR system provides.
+- **Crawler.** Prefer an API, RSS or sitemap over HTML scraping. Content hashes
+  for change detection, PDF and DOCX parsing (Tika), boilerplate removal,
+  tombstoning of removed pages, per-source schedule and run history.
+  HR-uploaded content outranks crawled content when they conflict.
 
 ## Proposed layout
 
 ```
 hr-employee-assistant/
-  knowledge-service/   Java: ingest + search API, crawler, parsers, scheduler
-  assistant-api/       Java: agent, tools, auth, chat stream, feed, confirm-action, LiveKit token
+  knowledge-service/   Java: ingest + search API (crawler added later)
+  assistant-api/       Java: agent, tools, auth, chat stream, feed, LiveKit token
   voice-glue/          Python: LiveKit agent for this persona
-  admin-ui/            React: HR upload, compose announcement/event, crawl status
-  mobile/              React Native (Expo dev build)
+  admin-ui/            React: HR upload, compose announcement/event
+  mobile/              React Native, Android first (Expo dev build)
 ```
 
 ## Milestones
 
+### Phase 1
+
 | # | Milestone | Outcome |
 |---|---|---|
-| 0 | Decisions, scaffold, **KB schema and persistence** (stop wiping on boot, also fix onboarding) | Shared KB contract |
-| 1 | Knowledge service plus HR admin UI (upload, compose event/announcement, expiry), hybrid search, heading-aware chunks | HR can publish; search is good |
-| 2 | Assistant API (text): persona, knowledge tools, citations, OIDC, redacted logging, **eval set from the real KB** | Trustworthy answers via curl |
-| 3 | Mobile v1: login, streaming chat, Feed | **MVP: employees ask about policies and happenings** |
-| 4 | Crawler: source config, authenticated fetch, change detection, scheduler, status page | Portal content flows in daily |
-| 5 | HR actions: mock client, read tools (balance, status), then confirmed writes and audit, then real adapter | Leave and PF loan from the app |
-| 6 | Voice: glue persona, mobile voice UI (push-to-talk first), quotas, Urdu/English | Voice chat |
-| 7 | Hardening: security and injection tests, LLM-judge groundedness evals, load test, pilot group | Production-ready |
+| 0 | Remaining decisions, scaffold, **KB schema and persistence** (stop wiping on boot, also fix onboarding) | Shared KB contract |
+| 1 | Knowledge service plus HR admin UI (upload, compose event/announcement, expiry), existing portal content loaded, hybrid search, heading-aware chunks | HR can publish; search is good |
+| 2 | Assistant API (text) on Claude: persona, knowledge tools, citations, sign-in, redacted logging, **eval set from the real KB** | Trustworthy answers via curl |
+| 3 | Android app v1: sign-in, streaming chat, Feed | **MVP: employees ask about policies and happenings** |
+| 4 | Voice: glue persona, mobile voice UI (push-to-talk first), quotas, languages | Voice chat |
+| 5 | On-prem deployment, security and injection tests, groundedness evals, load test, pilot group | Production-ready |
 
-Milestones 0-3 are the MVP. The crawler and the HR system integration depend on
-other people's access, so they come after it. Milestones 4 and 5 can run in
-parallel, and 6 slots in anywhere after 2.
+Milestones 0-3 are the MVP.
+
+### Later phases (each waits on something outside this project)
+
+| # | Milestone | Waits on |
+|---|---|---|
+| 6 | Portal crawler: source config, authenticated fetch, change detection, scheduler, status page | Portal access from IT |
+| 7 | HR actions: read tools (balance, status), confirmed writes, audit | The HR system's API |
 
 ## Top risks
 
-- **Intranet access.** The crawler needs a service account and probably runs
-  inside the company network or VPN. That needs IT's approval.
-- **HR system API availability.** Milestone 5 is blocked without it; the mock
-  lets us build everything else.
-- **Cost and privacy.** Internal documents go to an external LLM, which needs
-  company sign-off. Voice cost scales per minute.
-- **Stale or conflicting knowledge.** Mitigated by expiry, source ranking and
-  citations.
+- **Data leaving the network.** Claude, and possibly speech services, are
+  outside the on-prem boundary. Without sign-off the design changes.
+- **Cost.** Claude usage scales per question; voice adds a per-minute cost.
+- **Stale or conflicting knowledge.** Until the crawler exists, freshness depends
+  on HR uploading. Expiry dates and citations help.
 - **Mobile voice complexity.** LiveKit needs native modules, so Expo Go will not
   work; we need a dev build.
 - **Urdu quality.** The onboarding agent answers in English only; employees may
@@ -139,14 +169,12 @@ parallel, and 6 slots in anywhere after 2.
 
 ## Open decisions
 
-1. What is the internal portal (SharePoint, Confluence, WordPress, custom) and
-   how is it authenticated? Can IT provide a service account, API or RSS?
-2. What is the HR system, and does it expose a REST API or an MCP server? How do
-   leave and PF loan requests work today?
-3. Which identity provider do employees use (Azure AD, Google, other)?
-4. Mobile framework: React Native (recommended, fits our React code) or Flutter?
-   iOS and Android, or Android first?
-5. Languages: English only, or Urdu and English?
-6. Production LLM provider and any data-residency limits. Roughly how many
-   employees?
-7. Hosting: on-prem or cloud, VPN-only or publicly reachable?
+1. How do employees sign in (Azure AD, Google, other, or accounts we manage)?
+   Needed for milestone 2.
+2. Is it approved for questions and retrieved passages to be sent to Claude, and
+   by which route (Claude API or a cloud provider)?
+3. How do phones reach the on-prem backend: VPN or a public HTTPS endpoint?
+4. Languages: English only, or Urdu and English?
+5. Roughly how many employees will use it?
+6. Which Claude model (decide from the eval in milestone 2)?
+7. Voice: cloud speech services acceptable, or must audio stay on-prem?

@@ -8,7 +8,7 @@ A monorepo of HR automation for Centegy Technologies. Each top-level folder is a
 
 - `on-boarding-agent/` — voice + chat onboarding assistant (Python LiveKit glue, Java brain, React UI).
 - `job-posting-agent/` — drafts job postings, scores resumes, runs an approve/reject review queue (Java backend, React UI).
-- `hr-employee-assistant/` — **planned only**; contains `PLAN.md`, no code. Read the plan before starting it, and note its open decisions are unanswered.
+- `hr-employee-assistant/` — **planned only**; contains `PLAN.md`, no code. Read the plan before starting it: it records the decisions already made (React Native Android first, Claude in production, on-prem, portal crawler and HR integration in later phases) and the ones still open.
 
 There is no automated test suite anywhere (no `src/test`, no test files) and no Java linter. The only lint is `npm run lint` (oxlint) in the two UIs. Verify changes by building and exercising the running services (curl, or driving the UI).
 
